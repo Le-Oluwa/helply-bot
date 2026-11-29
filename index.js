@@ -15,6 +15,7 @@ const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 
 bot.setMyCommands([
   { command: "start",        description: "Get started / see the main menu" },
+  { command: "back",         description: "Go back one step in your request" },
   { command: "help",         description: "See what Helply can do" },
   { command: "services",     description: "Browse Food Runs, Laundry, Printing, Errands" },
   { command: "becomehelper", description: "Sign up to earn as a Helper" },
@@ -92,9 +93,111 @@ By continuing, you agree to these Terms & Conditions.`;
 
 // ================= STATE =================
 const pendingState = {};
+const draftMessageIds = {};
+
+function retireDraftPrompt(userId) {
+  const oldId = draftMessageIds[userId];
+  delete draftMessageIds[userId];
+  if (oldId) bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+    chat_id: userId, message_id: oldId
+  }).catch(() => {});
+}
 
 function clearPendingState(userId) {
   delete pendingState[userId];
+  retireDraftPrompt(userId);
+}
+
+// Save the preceding draft before moving forward. Never store payment/order state here.
+function advanceDraft(userId, next) {
+  const previous = pendingState[userId];
+  pendingState[userId] = { ...next, previous: previous || null };
+  retireDraftPrompt(userId);
+}
+
+const BACK_ROW = [{ text: "⬅️ Back", callback_data: "draft_back" }];
+
+async function sendDraftPrompt(userId, text, rows = []) {
+  const state = pendingState[userId];
+  const oldId = draftMessageIds[userId];
+  delete draftMessageIds[userId];
+  if (oldId) {
+    await bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+      chat_id: userId, message_id: oldId
+    }).catch(() => {});
+  }
+  const sent = await bot.sendMessage(userId, text, {
+    reply_markup: { inline_keyboard: [...rows, BACK_ROW] }
+  });
+  if (pendingState[userId] === state) draftMessageIds[userId] = sent.message_id;
+  return sent;
+}
+
+async function showMainMenu(userId) {
+  clearPendingState(userId);
+  return bot.sendMessage(userId, "🚀 Welcome to Helply! What would you like to do?", mainReplyKeyboard);
+}
+
+async function showDraftStep(userId) {
+  const state = pendingState[userId];
+  if (!state) return showMainMenu(userId);
+  switch (state.mode) {
+    case "services":
+      return renderServicesMenu(userId);
+    case "food_restaurants":
+      return renderRestaurantPicker(userId);
+    case "food_cart": {
+      const restaurant = findFoodRestaurant(state.restaurantId);
+      if (!restaurant) return sendServicesMenu(userId);
+      state.foodView = "menu";
+      const screen = renderFoodMenu(restaurant, state.cart);
+      // renderFoodMenu already includes its own Back row.
+      return sendDraftPrompt(userId, screen.text, screen.reply_markup.inline_keyboard.filter(row => row[0].callback_data !== "draft_back"));
+    }
+    case "category_detail":
+      return sendDraftPrompt(userId, state.category ? `📝 Tell me what you need for ${state.category}:` : "📝 Tell me what you need:");
+    case "location":
+      return sendDraftPrompt(userId, state.foodCost ? "📍 Where should the Helper deliver this?" : "📍 Where should the Helper meet you or drop this off?");
+    case "laundry_photo_wait":
+      return sendDraftPrompt(userId, "🧺 Laundry request\n\n📸 Please send a photo of what you'd like washed.");
+    case "print_awaiting_color":
+      return sendDraftPrompt(userId, "🖨️ Printing request\n\nFirst, black & white or color?", [[
+        { text: "⚫ Black & White", callback_data: "printcolor_bw" },
+        { text: "🎨 Color", callback_data: "printcolor_color" }
+      ]]);
+    case "print_paper":
+      return sendDraftPrompt(userId, "📄 What type of paper? (e.g. A4, Foolscap, Glossy)");
+    case "print_pages":
+      return sendDraftPrompt(userId, "📄 How many pages?");
+    case "print_binding_wait":
+      return sendDraftPrompt(userId, "📎 Does it need binding?", [[
+        { text: "✅ Yes", callback_data: "printbinding_yes" },
+        { text: "❌ No", callback_data: "printbinding_no" }
+      ]]);
+    case "print_note":
+      return sendDraftPrompt(userId, '📝 Any special note? (or type "none")');
+    case "print_delivery_location":
+      return sendDraftPrompt(userId, "📍 Where should the Helper meet you or drop this off?");
+    case "print_upload_wait":
+      return sendDraftPrompt(userId, "📎 Now send the document you'd like printed — as a file or a photo.");
+    default:
+      return showMainMenu(userId);
+  }
+}
+
+async function goBackDraft(userId) {
+  const state = pendingState[userId];
+  if (!state) return showMainMenu(userId);
+  const oldId = draftMessageIds[userId];
+  delete draftMessageIds[userId];
+  if (state.mode === "food_cart" && state.foodView && state.foodView !== "menu") {
+    state.foodView = "menu";
+  } else if (state.previous) pendingState[userId] = state.previous;
+  else clearPendingState(userId);
+  if (oldId) await bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+    chat_id: userId, message_id: oldId
+  }).catch(() => {});
+  return showDraftStep(userId);
 }
 
 // ================= HELPERS =================
@@ -648,8 +751,8 @@ async function finalizeLaundryOrder(msg, userId, state) {
     ? { type: "photo", fileId: msg.photo[msg.photo.length - 1].file_id }
     : msg.document ? { type: "document", fileId: msg.document.file_id } : null);
   if (!laundryMedia) {
-    pendingState[userId] = { mode: "laundry_photo_wait", requestText, locationText };
-    return bot.sendMessage(userId, "📸 Please send a photo of what you'd like washed.");
+    advanceDraft(userId, { mode: "laundry_photo_wait", requestText, locationText });
+    return showDraftStep(userId);
   }
 
   let taskId;
@@ -797,17 +900,19 @@ const SERVICE_CATEGORIES = {
 };
 
 async function sendServicesMenu(userId) {
-  return bot.sendMessage(userId, "📋 What do you need help with today?", {
-    reply_markup: {
-      inline_keyboard: [
+  clearPendingState(userId);
+  pendingState[userId] = { mode: "services", previous: null };
+  return renderServicesMenu(userId);
+}
+
+async function renderServicesMenu(userId) {
+  return sendDraftPrompt(userId, "📋 What do you need help with today?", [
         [{ text: "🍔 Food Runs",       callback_data: "service_food"     }],
         [{ text: "🧺 Laundry",         callback_data: "service_laundry"  }],
         [{ text: "🖨️ Printing",        callback_data: "service_printing" }],
         [{ text: "🏃 Errands",         callback_data: "service_errand"   }],
         [{ text: "✏️ Something else",  callback_data: "service_other"    }]
-      ]
-    }
-  });
+  ]);
 }
 
 // ================= FOOD MENUS =================
@@ -1581,6 +1686,7 @@ function renderFoodMenu(restaurant, cart) {
     ]);
   }
   rows.push([{ text: "✏️ Order from somewhere else", callback_data: "food_other" }]);
+  rows.push(BACK_ROW);
   rows.push([{ text: "❌ Cancel", callback_data: "food_cancel" }]);
 
   return { text, reply_markup: { inline_keyboard: rows } };
@@ -1619,18 +1725,16 @@ async function startFoodOrder(userId) {
   const active = FOOD_RESTAURANTS.filter(r => r.active);
   if (active.length === 0) return false;
 
-  if (active.length === 1) {
-    pendingState[userId] = { mode: "food_cart", restaurantId: active[0].id, cart: {} };
-    const screen = renderFoodMenu(active[0], {});
-    await bot.sendMessage(userId, screen.text, { reply_markup: screen.reply_markup });
-    return true;
-  }
-
-  const rows = active.map(r => [{ text: `🍽️ ${r.name}`, callback_data: `food_rest_${r.id}` }]);
-  rows.push([{ text: "✏️ Somewhere else", callback_data: "food_other" }]);
-  rows.push([{ text: "❌ Cancel",         callback_data: "food_cancel" }]);
-  await bot.sendMessage(userId, "🍽️ Where would you like to order from?", { reply_markup: { inline_keyboard: rows } });
+  advanceDraft(userId, { mode: "food_restaurants" });
+  await renderRestaurantPicker(userId);
   return true;
+}
+
+async function renderRestaurantPicker(userId) {
+  const rows = FOOD_RESTAURANTS.filter(r => r.active).map(r => [{ text: `🍽️ ${r.name}`, callback_data: `food_rest_${r.id}` }]);
+  rows.push([{ text: "✏️ Somewhere else", callback_data: "food_other" }]);
+  rows.push([{ text: "❌ Cancel", callback_data: "food_cancel" }]);
+  return sendDraftPrompt(userId, "🍽️ Where would you like to order from?", rows);
 }
 
 async function handleFoodCallback(q, data, userId) {
@@ -1639,11 +1743,29 @@ async function handleFoodCallback(q, data, userId) {
 
   // Edit the menu message in place (ignores Telegram's "message is not modified").
   async function show(text, reply_markup) {
+    // Track the displayed food sub-screen so /back behaves like Back to menu.
+    const current = pendingState[userId];
+    if (current?.mode === "food_cart") {
+      const buttons = reply_markup.inline_keyboard.flat();
+      current.foodView = buttons.some(b => b.callback_data.startsWith("food_inc_")) ? "cart"
+        : buttons.some(b => b.callback_data.startsWith("food_menu_")) ? "group" : "menu";
+    }
     try {
       await bot.editMessageText(text, { chat_id: chatId, message_id: messageId, reply_markup });
     } catch (err) {
       if (!/not modified/i.test(err.message)) console.log("FOOD MENU EDIT ERROR:", err.message);
     }
+  }
+
+  const state = pendingState[userId];
+  if (!["food_restaurants", "food_cart"].includes(state?.mode)) return denyCallback(q, "This menu is no longer active.");
+  if (state.mode === "food_restaurants" && !data.startsWith("food_rest_") && !["food_other", "food_cancel"].includes(data)) return denyCallback(q, "Choose a restaurant first.");
+  if (state.mode === "food_cart" && data.startsWith("food_rest_")) return denyCallback(q, "Go back to choose another restaurant.");
+  if (state.mode === "food_cart" && /^(food_menu_|food_cart_|food_clear_|food_done_|food_grp_)/.test(data)) {
+    if (data.split("_")[2] !== state.restaurantId) return denyCallback(q, "This menu is no longer active.");
+  }
+  if (state.mode === "food_cart" && /^(food_add_|food_inc_|food_dec_)/.test(data)) {
+    if (findFoodItem(data.slice(9))?.restaurant.id !== state.restaurantId) return denyCallback(q, "This menu is no longer active.");
   }
 
   if (data === "food_noop") return bot.answerCallbackQuery(q.id);
@@ -1656,18 +1778,18 @@ async function handleFoodCallback(q, data, userId) {
 
   // Not on the menu: fall back to typing the request
   if (data === "food_other") {
-    pendingState[userId] = { mode: "category_detail", category: "Food Runs" };
+    advanceDraft(userId, { mode: "category_detail", category: "Food Runs" });
     await show("✏️ Custom food order", { inline_keyboard: [] });
-    await bot.sendMessage(userId, "📝 Tell me what you need (e.g. \"2 portions of jollof rice and chicken from Mama Put\"):");
+    await sendDraftPrompt(userId, '📝 Tell me what you need (e.g. "2 portions of jollof rice and chicken from Mama Put"):');
     return bot.answerCallbackQuery(q.id);
   }
 
   if (data.startsWith("food_rest_")) {
     const restaurant = findFoodRestaurant(data.slice("food_rest_".length));
     if (!restaurant) return denyCallback(q, "❌ That restaurant isn't available right now");
-    pendingState[userId] = { mode: "food_cart", restaurantId: restaurant.id, cart: {} };
-    const screen = renderFoodMenu(restaurant, {});
-    await show(screen.text, screen.reply_markup);
+    advanceDraft(userId, { mode: "food_cart", restaurantId: restaurant.id, cart: {} });
+    await show("🍽️ Selected: " + restaurant.name, { inline_keyboard: [] });
+    await showDraftStep(userId);
     return bot.answerCallbackQuery(q.id);
   }
 
@@ -1764,19 +1886,19 @@ async function handleFoodCallback(q, data, userId) {
     const summary = lines.map(({ item, qty }) => `${qty}× ${item.name}`).join(", ");
 
     // From here the normal request flow takes over: location -> post to Helpers.
-    pendingState[userId] = {
+    advanceDraft(userId, {
       mode: "location",
       request: `[Food Runs] ${restaurant.name} — ${summary}`,
       category: "Food Runs",
       foodCost: total
-    };
+    });
 
     await show(
       `🧾 Your order — ${restaurant.name}\n\n${foodLinesText(lines)}\n\n💰 Food total: ${formatNaira(total)}\n\n` +
       "You'll pay this plus the Helper's delivery fee (agreed with the Helper).",
       { inline_keyboard: [] }
     );
-    await bot.sendMessage(userId, "📍 Where should the Helper deliver this?");
+    await showDraftStep(userId);
     return bot.answerCallbackQuery(q.id);
   }
 
@@ -1819,6 +1941,7 @@ Tap 📋 Our Services to pick a category (Food Runs, Laundry, Printing, Errands)
 📊 My Stats — See your Helper earnings
 /start — Main menu
 /help — This message
+/back — Return to the previous request step
 
 Need a hand? 📧 ${SUPPORT_EMAIL}`,
     { parse_mode: "Markdown" }
@@ -1855,6 +1978,14 @@ bot.onText(/\/services/, async (msg) => {
   return sendServicesMenu(msg.from.id.toString());
 });
 
+bot.onText(/^\/back(?:@\w+)?$/i, async (msg) => {
+  if (msg.chat.type !== "private") return;
+  if (!(await ensureSignedUp(msg.from))) return;
+  const userId = msg.from.id.toString();
+  if (!pendingState[userId]) return bot.sendMessage(userId, "There is no unfinished request to go back in.");
+  return goBackDraft(userId);
+});
+
 bot.onText(/\/help/, async (msg) => {
   if (!(await ensureSignedUp(msg.from))) return;
   return sendHelpMessage(msg.from.id.toString());
@@ -1880,6 +2011,10 @@ bot.on("message", async (msg) => {
   if (!currentUser) return;
 
   const state = pendingState[userId];
+  if (msg.text === BTN_SERVICES) return sendServicesMenu(userId);
+  if (msg.text === BTN_BECOME_HELPER) return sendBecomeHelperMessage(userId);
+  if (msg.text === BTN_STATS) return sendStatsMessage(userId);
+  if (msg.text === BTN_HELP) return sendHelpMessage(userId);
 
   // ── Printing: document/photo upload ──────────────────────────────────────
   if (state?.mode === "print_upload_wait") {
@@ -1903,27 +2038,21 @@ bot.on("message", async (msg) => {
       return finalizeLaundryOrder(msg, userId, { ...state, laundryMedia });
     }
 
-    pendingState[userId] = { mode: "category_detail", category: "Laundry", laundryMedia };
-    return bot.sendMessage(userId, "✅ Photo received!\n\n📝 Tell me what you need for Laundry:");
+    advanceDraft(userId, { mode: "category_detail", category: "Laundry", laundryMedia });
+    return sendDraftPrompt(userId, "✅ Photo received!\n\n📝 Tell me what you need for Laundry:");
   }
 
   if (!msg.text || msg.text.startsWith("/")) return;
 
   const text = msg.text.trim();
 
-  // ── Reply keyboard buttons ────────────────────────────────────────────────
-  if (text === BTN_SERVICES)      return sendServicesMenu(userId);
-  if (text === BTN_BECOME_HELPER) return sendBecomeHelperMessage(userId);
-  if (text === BTN_STATS)         return sendStatsMessage(userId);
-  if (text === BTN_HELP)          return sendHelpMessage(userId);
-
   // ── Printing: paper type ──────────────────────────────────────────────────
   if (state?.mode === "print_paper") {
     const paper = validatePaperType(text);
     if (!paper) return bot.sendMessage(userId, PAPER_HELP);
     const printData = { ...state.printData, paper };
-    pendingState[userId] = { mode: "print_pages", printData };
-    return bot.sendMessage(userId, "📄 How many pages?");
+    advanceDraft(userId, { mode: "print_pages", printData });
+    return showDraftStep(userId);
   }
 
   // ── Printing: page count ──────────────────────────────────────────────────
@@ -1933,15 +2062,8 @@ bot.on("message", async (msg) => {
       return bot.sendMessage(userId, `❌ Enter the number of pages as a number from 1 to ${MAX_PRINT_PAGES} (e.g. 10).`);
     }
     const printData = { ...state.printData, pages };
-    pendingState[userId] = { mode: "print_binding_wait", printData };
-    return bot.sendMessage(userId, "📎 Does it need binding?", {
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "✅ Yes", callback_data: "printbinding_yes" },
-          { text: "❌ No",  callback_data: "printbinding_no"  }
-        ]]
-      }
-    });
+    advanceDraft(userId, { mode: "print_binding_wait", printData });
+    return showDraftStep(userId);
   }
 
   // ── Printing: special note ────────────────────────────────────────────────
@@ -1951,8 +2073,8 @@ bot.on("message", async (msg) => {
       return bot.sendMessage(userId, "❌ Please keep the note short (200 characters max) and don't include phone numbers.");
     }
     const printData = { ...state.printData, note };
-    pendingState[userId] = { mode: "print_delivery_location", printData };
-    return bot.sendMessage(userId, "📍 Where should the Helper meet you or drop this off?");
+    advanceDraft(userId, { mode: "print_delivery_location", printData });
+    return showDraftStep(userId);
   }
 
   // ── Printing: delivery location ───────────────────────────────────────────
@@ -1960,13 +2082,17 @@ bot.on("message", async (msg) => {
     const location = validateLocation(text);
     if (!location) return bot.sendMessage(userId, locationError(text));
     const printData = { ...state.printData, location };
-    pendingState[userId] = { mode: "print_upload_wait", printData };
-    return bot.sendMessage(userId, "📎 Now send the document you'd like printed — as a file or a photo.");
+    advanceDraft(userId, { mode: "print_upload_wait", printData });
+    return showDraftStep(userId);
   }
 
   // ── Food menu: use the buttons ────────────────────────────────────────────
-  if (state?.mode === "food_cart") {
+  if (["food_cart", "food_restaurants"].includes(state?.mode)) {
     return bot.sendMessage(userId, "🍽️ Please use the buttons on the menu above to pick your food — or tap ❌ Cancel to start over.");
+  }
+
+  if (["print_awaiting_color", "print_binding_wait"].includes(state?.mode)) {
+    return bot.sendMessage(userId, "Please use the buttons above to choose an option or go back.");
   }
 
   // ── Category detail ───────────────────────────────────────────────────────
@@ -1974,11 +2100,11 @@ bot.on("message", async (msg) => {
     const request = validateRequestText(text);
     if (!request) return bot.sendMessage(userId, requestError(text));
     const requestText = state.category ? `[${state.category}] ${request}` : request;
-    pendingState[userId] = {
+    advanceDraft(userId, {
       mode: "location", request: requestText, category: state.category,
       ...(state.laundryMedia ? { laundryMedia: state.laundryMedia } : {})
-    };
-    return bot.sendMessage(userId, "📍 Where should the Helper meet you or drop this off?");
+    });
+    return showDraftStep(userId);
   }
 
   // ── Location step ─────────────────────────────────────────────────────────
@@ -1996,8 +2122,8 @@ bot.on("message", async (msg) => {
       if (state.laundryMedia) {
         return finalizeLaundryOrder(msg, userId, { requestText, locationText, laundryMedia: state.laundryMedia });
       }
-      pendingState[userId] = { mode: "laundry_photo_wait", requestText, locationText };
-      return bot.sendMessage(userId, "📸 Please send a photo of what you'd like washed.");
+      advanceDraft(userId, { mode: "laundry_photo_wait", requestText, locationText });
+      return showDraftStep(userId);
     }
 
     let taskId;
@@ -2069,8 +2195,10 @@ bot.on("message", async (msg) => {
   const request = validateRequestText(text);
   if (!request) return bot.sendMessage(userId, requestError(text));
 
-  pendingState[userId] = { mode: "location", request };
-  await bot.sendMessage(userId, "📍 Where should the Helper meet you or drop this off?");
+  // A typed request has a description step too, so Back can edit it.
+  advanceDraft(userId, { mode: "category_detail", category: null });
+  advanceDraft(userId, { mode: "location", request });
+  await showDraftStep(userId);
 });
 
 // ================= CALLBACK =================
@@ -2088,11 +2216,23 @@ bot.on("callback_query", async (q) => {
       return denyCallback(q, "⚠️ Please finish signing up first — open Helply privately and send /start");
     }
 
+    // Draft controls only work on the latest private request prompt.
+    if (data === "draft_back" || /^(food_|service_|printcolor_|printbinding_)/.test(data)) {
+      if (q.message?.chat.type !== "private" || draftMessageIds[userId] !== q.message.message_id) {
+        return denyCallback(q, "This step is no longer active. Use the latest buttons or /back.");
+      }
+    }
+    if (data === "draft_back") {
+      await goBackDraft(userId);
+      return bot.answerCallbackQuery(q.id);
+    }
+
     // FOOD MENU buttons (pick items -> cart -> delivery location)
     if (data.startsWith("food_")) return await handleFoodCallback(q, data, userId);
 
     // SERVICES MENU
     if (data.startsWith("service_")) {
+      if (pendingState[userId]?.mode !== "services") return denyCallback(q, "Open the services menu first.");
       const key = data.split("_")[1];
 
       // Food Runs opens the menu (when there's an active restaurant); otherwise it falls
@@ -2100,53 +2240,50 @@ bot.on("callback_query", async (q) => {
       if (key === "food" && await startFoodOrder(userId)) return bot.answerCallbackQuery(q.id);
 
       if (key === "other") {
-        pendingState[userId] = { mode: "category_detail", category: null };
-        await bot.sendMessage(userId, "📝 Tell me what you need:");
+        advanceDraft(userId, { mode: "category_detail", category: null });
+        await showDraftStep(userId);
         return bot.answerCallbackQuery(q.id);
       }
 
       if (key === "laundry") {
-        pendingState[userId] = { mode: "laundry_photo_wait" };
-        await bot.sendMessage(userId, "🧺 Laundry request\n\n📸 Please send a photo of what you'd like washed.");
+        advanceDraft(userId, { mode: "laundry_photo_wait" });
+        await showDraftStep(userId);
         return bot.answerCallbackQuery(q.id);
       }
 
       if (key === "printing") {
-        pendingState[userId] = { mode: "print_awaiting_color", printData: {} };
-        await bot.sendMessage(userId, "🖨️ Printing request\n\nFirst, black & white or color?", {
-          reply_markup: {
-            inline_keyboard: [[
-              { text: "⚫ Black & White", callback_data: "printcolor_bw"    },
-              { text: "🎨 Color",         callback_data: "printcolor_color" }
-            ]]
-          }
-        });
+        advanceDraft(userId, { mode: "print_awaiting_color", printData: {} });
+        await showDraftStep(userId);
         return bot.answerCallbackQuery(q.id);
       }
 
       const category = SERVICE_CATEGORIES[key];
       if (!category) return denyCallback(q, "❌ Unknown service category");
 
-      pendingState[userId] = { mode: "category_detail", category };
-      await bot.sendMessage(userId, `📝 Tell me what you need for ${category}:`);
+      advanceDraft(userId, { mode: "category_detail", category });
+      await showDraftStep(userId);
       return bot.answerCallbackQuery(q.id);
     }
 
     // PRINTING: COLOR CHOICE
     if (data.startsWith("printcolor_")) {
+      if (pendingState[userId]?.mode !== "print_awaiting_color") return denyCallback(q, "This step is no longer active.");
       const color     = data.split("_")[1];
+      if (!["bw", "color"].includes(color)) return denyCallback(q);
       const printData = { ...(pendingState[userId]?.printData || {}), color };
-      pendingState[userId] = { mode: "print_paper", printData };
-      await bot.sendMessage(userId, "📄 What type of paper? (e.g. A4, Foolscap, Glossy)");
+      advanceDraft(userId, { mode: "print_paper", printData });
+      await showDraftStep(userId);
       return bot.answerCallbackQuery(q.id);
     }
 
     // PRINTING: BINDING CHOICE
     if (data.startsWith("printbinding_")) {
+      if (pendingState[userId]?.mode !== "print_binding_wait") return denyCallback(q, "This step is no longer active.");
       const choice    = data.split("_")[1];
+      if (!["yes", "no"].includes(choice)) return denyCallback(q);
       const printData = { ...(pendingState[userId]?.printData || {}), binding: choice === "yes" };
-      pendingState[userId] = { mode: "print_note", printData };
-      await bot.sendMessage(userId, "📝 Any special note? (or type \"none\")");
+      advanceDraft(userId, { mode: "print_note", printData });
+      await showDraftStep(userId);
       return bot.answerCallbackQuery(q.id);
     }
 
